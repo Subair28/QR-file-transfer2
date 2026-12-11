@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>QR File Transfer</title>
+<meta name="claude:search" content="Prototype one-way file transfer by animated QR code grids. Sender page shows a slideshow of fountain-coded QR codes from a chosen file. Receiver page scans them with the camera and rebuilds the file for download. Works on phones and laptops.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<style>
+:root{--bg:#f6f6f4;--fg:#1d1d1b;--mut:#6b6b66;--card:#fff;--acc:#2b6cb0;--line:#dcdcd6;box-sizing:border-box}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--fg:#eee;--mut:#9a9a94;--card:#222220;--acc:#6aa6e8;--line:#3a3a36}}
+:root[data-theme="dark"]{--bg:#161615;--fg:#eee;--mut:#9a9a94;--card:#222220;--acc:#6aa6e8;--line:#3a3a36}
+*{box-sizing:border-box}
+body{margin:0 auto;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif;padding:16px;max-width:620px;min-height:100vh}
+h1{font-size:1.3rem;margin:4px 0 12px}
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+button{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+button:disabled{opacity:.5;cursor:default}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+label{display:block;margin:12px 0 4px;color:var(--mut);font-size:.9rem}
+input[type=range],select,input[type=file]{width:100%}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.stage{display:grid;place-items:center;background:#fff;padding:12px;gap:8px;aspect-ratio:1/1;width:65vmin;margin:14px auto;border-radius:6px}
+.stage canvas{display:block;background:#fff}
+.stage:empty{display:none}
+.wrap{position:relative;margin-top:10px;overflow:hidden;border-radius:10px}
+video{display:block;width:100%;border-radius:10px;background:#000}
+#guide{position:absolute;display:none;border:2px dashed var(--acc);border-radius:8px;pointer-events:none;box-sizing:border-box;box-shadow:0 0 0 100vmax rgba(0,0,0,.35)}
+.info{font-size:.9rem;color:var(--mut);white-space:pre-line;margin-top:8px}
+progress{width:100%;height:14px;margin-top:10px}
+.bad{color:#c53030}.good{color:#2f855a}
+</style>
+</head>
+<body>
+<h1>QR file transfer</h1>
+<div class="tabs"><button id="tSend" class="on">Send</button><button id="tRecv">Receive</button></div>
+
+<section id="sendSec" class="card">
+  <label for="file">File to send</label>
+  <input type="file" id="file">
+  <label for="grid">Codes per frame</label>
+  <select id="grid">
+    <option value="1">1 (single code, largest)</option>
+    <option value="2" selected>2 x 2 (4 codes)</option>
+    <option value="3">3 x 3 (9 codes)</option>
+  </select>
+  <label>Grid size on screen: <span id="areaV">65</span>%</label>
+  <input type="range" id="area" min="40" max="80" value="65">
+  <label>Frames per second: <span id="fpsV">4</span></label>
+  <input type="range" id="fps" min="1" max="10" value="4">
+  <div class="row"><button id="start" disabled>Start</button><button id="stop" disabled>Stop</button></div>
+  <div id="sendInfo" class="info">Choose a file to begin.</div>
+  <div id="stage" class="stage"></div>
+</section>
+
+<section id="recvSec" class="card" hidden>
+  <button id="cam">Start camera</button>
+  <label for="gridR">Codes per frame</label>
+  <select id="gridR">
+    <option value="0" selected>Auto</option>
+    <option value="1">1 (single code)</option>
+    <option value="2">2 x 2 (4 codes)</option>
+    <option value="3">3 x 3 (9 codes)</option>
+  </select>
+  <div class="wrap"><video id="video" playsinline muted></video><div id="guide"></div></div>
+  <canvas id="cv" hidden></canvas>
+  <progress id="prog" value="0" max="1"></progress>
+  <div id="recvInfo" class="info">Point the camera at the sender's grid and fit the codes inside the dashed box.</div>
+  <div id="result"></div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+// Bytes per code, by codes-per-frame. Smaller payloads make codes much easier
+// for a camera to read, so every grid size stays usable.
+const BS_BY_GRID = { 1: 256, 2: 128, 3: 64 };
+const MAXP = 1280;         // longest side of the camera frame we decode
+const SCAN_FRAC = 0.86;    // the dashed box covers this part of the short side
+const MIN_CELL = 80;       // smallest cell, in camera pixels, worth decoding
+const TILE_PAD = 0.06;     // slack around a cell, inside the code's white margin
+const PAD_PX = 12, GAP_PX = 8, QR_BORDER = 3;  // PAD_PX and GAP_PX match .stage in the CSS
+
+/* ---------- helpers ---------- */
+const T = new Uint32Array(256);
+for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; T[n] = c >>> 0; }
+const crc32 = u8 => { let c = 0xFFFFFFFF; for (const b of u8) c = T[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+const b64 = u8 => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const xor = (a, b) => { for (let j = 0; j < a.length; j++) a[j] ^= b[j]; };
+const gzip = (bytes, Stream) =>
+  new Response(new Blob([bytes]).stream().pipeThrough(new Stream('gzip')))
+    .arrayBuffer().then(b => new Uint8Array(b));
+const gz = b => gzip(b, CompressionStream);
+const gunz = b => gzip(b, DecompressionStream);
+
+/* ---------- LT fountain code (robust soliton, peeling decoder) ---------- */
+const rng = seed => { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
+const cdfCache = {};
+function cdf(k) {
+  if (cdfCache[k]) return cdfCache[k];
+  const c = 0.1, delta = 0.05, R = c * Math.log(k / delta) * Math.sqrt(k);
+  const pivot = Math.max(1, Math.min(k, Math.floor(k / R)));
+  const w = new Float64Array(k + 1); let sum = 0;
+  for (let i = 1; i <= k; i++) {
+    const rho = i === 1 ? 1 / k : 1 / (i * (i - 1));
+    const tau = i < pivot ? R / (i * k) : i === pivot ? R * Math.log(R / delta) / k : 0;
+    w[i] = rho + tau; sum += w[i];
+  }
+  const out = new Float64Array(k + 1); let acc = 0;
+  for (let i = 1; i <= k; i++) { acc += w[i] / sum; out[i] = acc; }
+  return (cdfCache[k] = out);
+}
+function neighbors(seed, k) {
+  if (k === 1) return [0];
+  const r = rng(seed), u = r(), F = cdf(k);
+  let d = 1; while (d < k && F[d] < u) d++;
+  const set = new Set();
+  while (set.size < d) set.add(Math.floor(r() * k));
+  return [...set];
+}
+
+/* ---------- sender ---------- */
+let job = null, seed = 1, timer = null, wake = null;
+let canvases = [], shownGrid = 0;
+
+function makeDrop(s) {
+  const m = job.meta;
+  const data = new Uint8Array(m.bs);
+  for (const i of neighbors(s, m.k)) xor(data, job.blocks[i]);
+  return ['LT1', s, m.k, m.bs, m.len, m.c, m.crc, m.name, b64(data)].join('|');
+}
+
+async function loadJob(f) {
+  const raw = new Uint8Array(await f.arrayBuffer());
+  const comp = await gz(raw);
+  const c = comp.length < raw.length ? 1 : 0;
+  job = { data: c ? comp : raw, rawLen: raw.length,
+          meta: { c, crc: crc32(raw), name: encodeURIComponent(f.name) } };
+  build();
+}
+function build() {
+  if (!job) return;
+  if (typeof qrcode !== 'function') {
+    $('sendInfo').textContent = 'The QR generator did not load. Check your connection and reload the page.';
+    return;
+  }
+  const m = job.meta, g = +$('grid').value;
+  m.bs = BS_BY_GRID[g] || 256;
+  m.len = job.data.length;
+  m.k = Math.max(1, Math.ceil(m.len / m.bs));
+  job.blocks = [];
+  for (let i = 0; i < m.k; i++) {
+    const b = new Uint8Array(m.bs);
+    b.set(job.data.subarray(i * m.bs, (i + 1) * m.bs));
+    job.blocks.push(b);
+  }
+  seed = 1;
+  $('start').disabled = false;
+  $('sendInfo').textContent = `${decodeURIComponent(m.name)}: ${(job.rawLen / 1024).toFixed(1)} KB` +
+    (m.c ? ` → ${(m.len / 1024).toFixed(1)} KB compressed` : ' (compression gave no gain, sending raw)') +
+    `\n${m.k} blocks of ${m.bs} bytes, ${g * g} code(s) per frame`;
+}
+$('file').onchange = e => { const f = e.target.files[0]; if (f) loadJob(f); };
+
+/* Draw one QR code onto a canvas at a whole number of device pixels per module,
+   so the browser does not have to resample it (resampling breaks scanning). */
+function drawCode(canvas, text, targetPx) {
+  const q = qrcode(0, 'L');
+  q.addData(text); q.make();
+  const n = q.getModuleCount(), total = n + QR_BORDER * 2;
+  const dpr = window.devicePixelRatio || 1;
+  const px = Math.max(1, Math.floor(targetPx * dpr / total));
+  const size = px * total;
+  canvas.width = size; canvas.height = size;
+  canvas.style.width = (size / dpr) + 'px';
+  canvas.style.height = (size / dpr) + 'px';
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, size, size);
+  ctx.fillStyle = '#000'; ctx.beginPath();
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++)
+    if (q.isDark(r, c)) ctx.rect((c + QR_BORDER) * px, (r + QR_BORDER) * px, px, px);
+  ctx.fill();
+}
+
+/* Set the stage width, and rebuild the canvases when the grid size changes. */
+function syncStage() {
+  const g = +$('grid').value, stage = $('stage');
+  stage.style.width = $('area').value + 'vmin';
+  if (g === shownGrid) return g;
+  shownGrid = g;
+  stage.style.gridTemplateColumns = `repeat(${g},1fr)`;
+  stage.style.gridTemplateRows = `repeat(${g},1fr)`;
+  stage.replaceChildren();
+  canvases = [];
+  for (let i = 0; i < g * g; i++) canvases.push(stage.appendChild(document.createElement('canvas')));
+  return g;
+}
+function renderFrame() {
+  if (!job) return;
+  const g = syncStage(), w = $('stage').getBoundingClientRect().width || 400;
+  const cell = Math.max(40, Math.floor((w - 2 * PAD_PX - GAP_PX * (g - 1)) / g));
+  for (const c of canvases) drawCode(c, makeDrop(seed++), cell);
+}
+function restartTimer() {
+  clearInterval(timer);
+  timer = setInterval(renderFrame, 1000 / +$('fps').value);
+}
+$('area').oninput = () => { $('areaV').textContent = $('area').value; if (timer) renderFrame(); };
+$('fps').oninput = () => { $('fpsV').textContent = $('fps').value; if (timer) restartTimer(); };
+$('grid').onchange = () => { build(); renderFrame(); };
+$('start').onclick = () => {
+  if (!job) return;
+  renderFrame();
+  restartTimer();
+  $('start').disabled = true; $('stop').disabled = false;
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').then(l => wake = l).catch(() => {});
+};
+$('stop').onclick = () => {
+  clearInterval(timer); timer = null;
+  if (wake) { wake.release(); wake = null; }
+  $('start').disabled = false; $('stop').disabled = true;
+};
+
+/* ---------- receiver ---------- */
+let st = null, stream = null, lastG = 0;
+const cv = $('cv');
+const ctx = cv.getContext('2d', { willReadFrequently: true });
+
+
+function addDrop(s, payload) {
+  const nb = new Set(neighbors(s, st.k)), data = payload.slice();
+  for (const i of [...nb]) if (st.blocks[i]) { xor(data, st.blocks[i]); nb.delete(i); }
+  if (nb.size === 0) return;
+  const d = { nb, data };
+  if (nb.size === 1) resolve(d); else st.pending.push(d);
+}
+function resolve(d) {
+  const q = [d];
+  while (q.length) {
+    const cur = q.pop();
+    if (cur.nb.size !== 1) continue;
+    const i = [...cur.nb][0];
+    if (st.blocks[i]) { cur.nb.delete(i); continue; }
+    st.blocks[i] = cur.data; st.known++; cur.nb.delete(i);
+    for (const p of st.pending) if (p.nb.has(i)) {
+      p.nb.delete(i); xor(p.data, cur.data);
+      if (p.nb.size === 1) q.push(p);
+    }
+    st.pending = st.pending.filter(p => p.nb.size > 1);
+  }
+}
+function ingest(text) {
+  const p = text.split('|');
+  if (p[0] !== 'LT1' || p.length !== 9 || (st && st.done)) return;
+  const s = +p[1], m = { k: +p[2], bs: +p[3], len: +p[4], c: +p[5], crc: +p[6], name: p[7] };
+  const key = `${m.crc}-${m.len}-${m.k}`;
+  if (!st || st.key !== key) {
+    st = { key, ...m, blocks: new Array(m.k), known: 0, pending: [], seen: new Set(), count: 0, done: false };
+  } else if (st.seen.has(s)) return;
+  st.seen.add(s); st.count++;
+  addDrop(s, unb64(p[8]));
+  updateUI();
+  if (st.known === st.k) finish();
+}
+function updateUI() {
+  $('prog').value = st.known / st.k;
+  $('recvInfo').textContent = `Droplets received: ${st.count}\nBlocks recovered: ${st.known} of ${st.k}`;
+}
+async function finish() {
+  st.done = true;
+  const data = new Uint8Array(st.len);
+  st.blocks.forEach((b, i) => data.set(b.subarray(0, Math.min(st.bs, st.len - i * st.bs)), i * st.bs));
+  const out = st.c ? await gunz(data) : data;
+  const ok = crc32(out) === st.crc;
+  const res = $('result'); res.replaceChildren();
+  const msg = document.createElement('p');
+  msg.className = ok ? 'good' : 'bad';
+  msg.textContent = ok ? 'Checksum OK. File received.' : 'Checksum failed. The file may be corrupted, do not use it.';
+  res.appendChild(msg);
+  if (ok) {
+    let name = 'received.bin'; try { name = decodeURIComponent(st.name); } catch (e) {}
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([out])); a.download = name;
+    a.textContent = `Download ${name}`;
+    res.appendChild(a);
+  }
+  stopCam();
+}
+
+/* Camera, and scanning of a grid of codes.
+   The dashed guide box tells the user where to fit the codes. We only look
+   inside that box, so the codes do not have to fill the whole camera frame. */
+$('cam').onclick = async () => {
+  if (stream) return;
+  if (typeof jsQR !== 'function') {
+    $('recvInfo').textContent = 'The QR reader did not load. Check your connection and reload the page.';
+    return;
+  }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } }, audio: false });
+  } catch (e) { $('recvInfo').textContent = 'Camera unavailable: ' + e.message; return; }
+  const v = $('video'); v.srcObject = stream; await v.play();
+  $('cam').textContent = 'Camera on'; $('cam').disabled = true;
+  positionGuide();
+  requestAnimationFrame(positionGuide);
+  scanLoop();
+};
+function stopCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; lastG = 0; $('cam').disabled = false; $('cam').textContent = 'Start camera';
+  $('guide').style.display = 'none';
+}
+/* Place the dashed box exactly where scanFrame() looks. */
+function positionGuide() {
+  const v = $('video'), d = $('guide');
+  const rw = v.clientWidth, rh = v.clientHeight;
+  if (!rw || !rh) { d.style.display = 'none'; return; }
+  const side = Math.min(rw, rh) * SCAN_FRAC;
+  d.style.display = 'block';
+  d.style.width = d.style.height = side + 'px';
+  d.style.left = ((rw - side) / 2) + 'px';
+  d.style.top = ((rh - side) / 2) + 'px';
+}
+window.addEventListener('resize', positionGuide);
+
+function scanLoop() {
+  if (!stream) return;
+  const v = $('video');
+  if (v.readyState >= 2 && v.videoWidth && !(st && st.done)) {
+    const w = Math.min(v.videoWidth, MAXP), h = Math.round(v.videoHeight * w / v.videoWidth);
+    cv.width = w; cv.height = h;
+    ctx.drawImage(v, 0, 0, w, h);
+    scanFrame(ctx, w, h);
+  }
+  setTimeout(scanLoop, 40);
+}
+
+function gridsToTry() {
+  const sel = +$('gridR').value || 0;
+  if (sel) return [sel];
+  if (lastG) return [lastG];
+  return [1, 2, 3];
+}
+
+let tileBuf = new Uint8ClampedArray(0);
+function copyTile(src, x, y, w, h) {
+  const need = w * h * 4;
+  if (tileBuf.length < need) tileBuf = new Uint8ClampedArray(need);
+  const sd = src.data, sw = src.width;
+  for (let r = 0; r < h; r++) {
+    const from = ((y + r) * sw + x) * 4;
+    tileBuf.set(sd.subarray(from, from + w * 4), r * w * 4);
+  }
+  // jsQR needs a buffer of exactly w*h*4 pixels, so trim any extra space
+  return need === tileBuf.length ? tileBuf : tileBuf.subarray(0, need);
+}
+
+/* Decode the codes of one grid layout. Each cell gets a little slack, so a
+   small aim error still leaves the whole code inside the crop. */
+function scanGrid(box, side, g) {
+  const cw = side / g;
+  if (cw < MIN_CELL) return 0;
+  const pad = cw * TILE_PAD;
+  let hits = 0;
+  for (let r = 0; r < g; r++) for (let c = 0; c < g; c++) {
+    const x0 = Math.max(0, Math.floor(c * cw - pad)), y0 = Math.max(0, Math.floor(r * cw - pad));
+    const x1 = Math.min(side, Math.ceil((c + 1) * cw + pad)), y1 = Math.min(side, Math.ceil((r + 1) * cw + pad));
+    const tw = x1 - x0, th = y1 - y0;
+    if (tw < 40 || th < 40) continue;
+    const code = jsQR(copyTile(box, x0, y0, tw, th), tw, th, { inversionAttempts: 'dontInvert' });
+    if (code && code.data.startsWith('LT1|')) { hits++; ingest(code.data); }
+    if (st && st.done) return hits;
+  }
+  return hits;
+}
+
+function scanFrame(ctx, w, h) {
+  const side = Math.floor(Math.min(w, h) * SCAN_FRAC);
+  if (side < 100) return;
+  const bx = Math.floor((w - side) / 2), by = Math.floor((h - side) / 2);
+  const box = ctx.getImageData(bx, by, side, side);
+  let bestG = 0, best = 0;
+  for (const g of gridsToTry()) {
+    const hits = scanGrid(box, side, g);
+    if (hits > best) { best = hits; bestG = g; }
+    if (st && st.done) return;
+  }
+  if (bestG) lastG = bestG;   // remember the layout that works and check only it
+}
+
+/* ---------- tabs ---------- */
+function tab(send) {
+  $('sendSec').hidden = !send; $('recvSec').hidden = send;
+  $('tSend').classList.toggle('on', send); $('tRecv').classList.toggle('on', !send);
+  if (send) stopCam();
+}
+$('tSend').onclick = () => tab(true);
+$('tRecv').onclick = () => tab(false);
+
+/* On a small screen (a phone) the codes are physically tiny, so start with one
+   big code per frame instead of four small ones. */
+if (Math.min(screen.width, screen.height) < 600) {
+  $('grid').value = '1';
+  $('area').value = '80';
+  $('areaV').textContent = '80';
+}
+</script>
+</body>
+</html>
