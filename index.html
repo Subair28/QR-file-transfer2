@@ -77,6 +77,7 @@ progress{width:100%;height:14px;margin-top:10px}
     <div id="sendInfo" class="info">Choose a file to begin.</div>
     <div id="maxSize" class="info"></div>
     <div id="colHint" class="info" hidden>Colour grid reads best with the phone held straight and close. Keep the tilt under about 5°.</div>
+    <div id="colWarn" class="info bad" hidden></div>
   </div>
   <div id="stage" class="stage"></div>
 </section>
@@ -85,6 +86,7 @@ progress{width:100%;height:14px;margin-top:10px}
   <div class="bar">
     <button id="cam">Start camera</button>
     <button id="clear">Clear</button>
+    <button id="switchFile" hidden>Switch to new file</button>
     <label for="gridR">Codes per frame</label>
     <select id="gridR">
       <option value="0" selected>Auto</option>
@@ -115,6 +117,8 @@ const SCAN_FRAC = 0.86;    // the dashed box covers this part of the short side
 const MIN_CELL = 80;       // smallest cell, in camera pixels, worth decoding
 const TILE_PAD = 0.06;     // slack around a cell, inside the code's white margin
 const LOCK_MISS = 120;     // frames with no hit before the saved layout is opened again
+const IDLE_SWITCH_MS = 60000;   // a foreign file may take over after this long with no codes for the current one
+const MIN_COLOUR_CELL = 6;      // smallest colour cell, in CSS pixels, that we call readable
 const PAD_PX = 4, GAP_PX = 4, QR_BORDER = 3;   // PAD_PX and GAP_PX match .stage in the CSS
 
 /* ---------- helpers ---------- */
@@ -270,6 +274,24 @@ function advice() {
     ' at these settings.' +
     (cpbMeasured[mode] ? ` Based on your last scan: ${cpb[mode].toFixed(1)} codes per block.` : '') +
     ' Bigger files can take many minutes.';
+  updateColourWarn();
+}
+/* Warn, do not shrink, when one colour cell is under MIN_COLOUR_CELL CSS pixels. */
+function updateColourWarn(measuredW) {
+  const w = $('colWarn');
+  if ($('grid').value !== 'c') { w.hidden = true; w.textContent = ''; return; }
+  const stageW = measuredW ?? $('stage').getBoundingClientRect().width;
+  if (!stageW) { w.hidden = true; w.textContent = ''; return; }
+  const cssW = Math.max(160, Math.floor(stageW - 2 * PAD_PX));
+  const cell = cssW * CELL_U / FW;
+  if (cell < MIN_COLOUR_CELL) {
+    w.textContent = `Colour cells are only about ${cell.toFixed(1)} CSS pixels wide on this screen. ` +
+      'The colour grid needs a larger stage on this device. Rotate the screen, widen the window, ' +
+      'or choose another Codes per frame option.';
+    w.hidden = false;
+  } else {
+    w.hidden = true; w.textContent = '';
+  }
 }
 $('file').onchange = e => { const f = e.target.files[0]; if (f) loadJob(f); };
 
@@ -375,6 +397,7 @@ function renderFrame() {
   if (!job) return;
   const v = syncStage(), w = $('stage').getBoundingClientRect().width || 400;
   if (v === 'c') {
+    updateColourWarn(w);
     if (!drawColour(canvases[0], makeDrop(seed++), Math.max(160, Math.floor(w - 2 * PAD_PX)))) colourTooLong();
     return;
   }
@@ -404,6 +427,7 @@ $('stop').onclick = () => {
 
 /* ---------- receiver ---------- */
 let st = null, stream = null, lastG = 0, lastC = false;
+let foreign = 0, pendingDrop = null;   // receiver-level: a foreign file seen during a transfer, and how many of its droplets
 let lastDrop = 0, speed = 0, codeTick = 0;   // for the time left line
 let framesSeen = 0, framesHit = 0, missStreak = 0, ticks = 0;   // scan stats for the user
 const TIP = "Point the camera at the sender's grid and fit the codes inside the dashed box.";
@@ -467,19 +491,29 @@ function ingest(text, mode) {
     }
     return;
   }
+  const now = performance.now();
   if (st && st.key === key) {
     if (st.done || st.seen.has(s)) return;
   } else {
-    /* First droplet of a new transfer: reset, even after an old one ended. */
+    /* A new key while a transfer is in progress is a foreign file: ignore it,
+       unless the current transfer has been idle for more than 60 s. A
+       finished or absent transfer starts the new file at once. */
+    if (st && !st.done && now - st.last <= IDLE_SWITCH_MS) {
+      foreign++; pendingDrop = { text, mode };
+      $('switchFile').hidden = false;
+      updateUI();
+      return;
+    }
+    pendingDrop = null; foreign = 0; $('switchFile').hidden = true;
     st = { key, mode: mode === 'c' ? 'c' : 'qr', k, bs, len, c, crc: fcrc, name,
            blocks: new Array(k), known: 0, byBlock: new Map(), seen: new Set(), badSeen: new Set(),
-           count: 0, bad: 0, done: false };
+           count: 0, bad: 0, done: false, last: now };
     lastDrop = 0; speed = 0; codeTick = 0;
     $('result').replaceChildren();
     $('prog').value = 0;
   }
-  st.seen.add(s); st.count++;
-  codeTick++; lastDrop = performance.now();
+  st.seen.add(s); st.count++; st.last = now;
+  codeTick++; lastDrop = now;
   addDrop(s, raw);
   /* After addDrop, so the blocks this code just unlocked are counted. */
   if (st.known) cpb[st.mode] = Math.min(4, Math.max(1.3, st.count / st.known));
@@ -511,6 +545,7 @@ function updateUI() {
   $('eta').textContent = etaText();
   $('recvInfo').textContent = `Droplets received: ${st.count}` +
     `\nBad droplets discarded: ${st.bad}` +
+    (foreign ? `\nForeign droplets seen: ${foreign}` : '') +
     `\nBlocks recovered: ${st.known} of ${st.k}` + stats();
 }
 /* Once a second: update the speed and redraw the line, so it also moves when
@@ -524,6 +559,7 @@ setInterval(() => {
 async function finish() {
   const s = st;   // this transfer; a new key can replace st while we unzip
   s.done = true;
+  pendingDrop = null; $('switchFile').hidden = true;
   $('eta').textContent = '';
   const res = $('result'); res.replaceChildren();
   const msg = document.createElement('p');
@@ -552,22 +588,31 @@ async function finish() {
     stopCam();
     return;
   }
-  /* Do not dead-end: say what happened and give a way on without a reload. */
-  msg.textContent = 'Checksum failed. The file is damaged, so it was not saved. ' +
-    'You can keep scanning more droplets of this file, or start again.';
+  /* Do not dead-end: say what happened and give a way on without a reload.
+     Every droplet passed its own CRC, so with no bad droplets the sender is
+     the likely cause and more scanning cannot help. */
   const row = document.createElement('div'); row.className = 'row';
-  const keep = document.createElement('button'); keep.textContent = 'Keep scanning';
-  keep.onclick = () => {
-    /* Drop the bad blocks and keep the camera on. Clean droplets of this file
-       build it again from the start; a new transfer also resets by itself. */
-    if (st !== s) return;
-    st = null; lastDrop = 0; speed = 0; codeTick = 0;
-    $('result').replaceChildren(); $('prog').value = 0; $('eta').textContent = '';
-    $('recvInfo').textContent = TIP;
-  };
+  if (s.bad > 0) {
+    msg.textContent = 'Checksum failed. The file is damaged, so it was not saved. ' +
+      'You can keep scanning more droplets of this file, or start again.';
+    const keep = document.createElement('button'); keep.textContent = 'Keep scanning';
+    keep.onclick = () => {
+      /* Drop the bad blocks and keep the camera on. Clean droplets of this file
+         build it again from the start; a new transfer also resets by itself. */
+      if (st !== s) return;
+      st = null; lastDrop = 0; speed = 0; codeTick = 0;
+      pendingDrop = null; foreign = 0; $('switchFile').hidden = true;
+      $('result').replaceChildren(); $('prog').value = 0; $('eta').textContent = '';
+      $('recvInfo').textContent = TIP;
+    };
+    row.appendChild(keep);
+  } else {
+    msg.textContent = 'All codes read correctly, but the file did not match its checksum. ' +
+      'The sender may have a bug. Try sending again.';
+  }
   const again = document.createElement('button'); again.textContent = 'Start again';
   again.onclick = () => { if (st !== s) return; stopCam(); clearRecv(); };
-  row.appendChild(keep); row.appendChild(again);
+  row.appendChild(again);
   res.appendChild(row);
 }
 
@@ -607,8 +652,19 @@ function stopCam() {
   $('cam').disabled = false; $('cam').textContent = 'Start camera';
   $('guide').style.display = 'none';
 }
+/* Switch to the foreign file kept in pendingDrop, and feed its first droplet. */
+function switchToNewFile() {
+  if (!pendingDrop) return;
+  const p = pendingDrop; pendingDrop = null; foreign = 0;
+  $('switchFile').hidden = true;
+  st = null; lastDrop = 0; speed = 0; codeTick = 0;
+  $('result').replaceChildren(); $('prog').value = 0; $('eta').textContent = '';
+  ingest(p.text, p.mode);
+}
+$('switchFile').onclick = switchToNewFile;
 function clearRecv() {
-  st = null; lastG = 0; lastC = false; missStreak = 0; framesSeen = 0; framesHit = 0;
+  st = null; pendingDrop = null; foreign = 0; $('switchFile').hidden = true;
+  lastG = 0; lastC = false; missStreak = 0; framesSeen = 0; framesHit = 0;
   $('recvHint').hidden = true;
   lastDrop = 0; speed = 0; codeTick = 0;
   $('prog').value = 0; $('result').replaceChildren(); $('recvInfo').textContent = TIP; $('eta').textContent = '';

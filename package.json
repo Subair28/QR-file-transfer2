@@ -1,0 +1,15 @@
+{
+  "name": "qr-file-transfer2",
+  "private": true,
+  "description": "Test-only packages. The app (index.html) has no build step and loads its two libraries from pinned CDNs with SRI.",
+  "scripts": {
+    "test": "node test/roundtrip.mjs && node test/render-decode.mjs",
+    "test:roundtrip": "node test/roundtrip.mjs",
+    "test:render": "node test/render-decode.mjs"
+  },
+  "devDependencies": {
+    "@napi-rs/canvas": "^0.1.65",
+    "jsqr": "1.4.0",
+    "qrcode-generator": "1.4.4"
+  }
+}
