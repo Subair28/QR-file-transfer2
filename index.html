@@ -68,6 +68,7 @@ progress{width:100%;height:14px;margin-top:10px}
       <option value="1">1 (single code, largest)</option>
       <option value="2" selected>2 x 2 (4 codes)</option>
       <option value="3">3 x 3 (9 codes)</option>
+      <option value="c">Colour grid (test, 64 x 64 cells)</option>
     </select>
     <label>Grid size on screen: <span id="areaV">100</span>%</label>
     <input type="range" id="area" min="60" max="100" value="100">
@@ -106,6 +107,7 @@ const $ = id => document.getElementById(id);
 // Bytes per code, by codes-per-frame. Smaller payloads make codes much easier
 // for a camera to read, so every grid size stays usable.
 const BS_BY_GRID = { 1: 256, 2: 128, 3: 64 };
+const BS_COLOUR = 512;     // bytes per colour frame (one frame per droplet)
 const MAXP = 1280;         // longest side of the camera frame we decode
 const SCAN_FRAC = 0.86;    // the dashed box covers this part of the short side
 const MIN_CELL = 80;       // smallest cell, in camera pixels, worth decoding
@@ -176,8 +178,8 @@ function build() {
     $('sendInfo').textContent = 'The QR generator did not load. Check your connection and reload the page.';
     return;
   }
-  const m = job.meta, g = +$('grid').value;
-  m.bs = BS_BY_GRID[g] || 256;
+  const m = job.meta, v = $('grid').value, g = +v, col = v === 'c';
+  m.bs = col ? BS_COLOUR : (BS_BY_GRID[g] || 256);
   m.len = job.data.length;
   m.k = Math.max(1, Math.ceil(m.len / m.bs));
   job.blocks = [];
@@ -190,15 +192,15 @@ function build() {
   $('start').disabled = false;
   $('sendInfo').textContent = `${decodeURIComponent(m.name)}: ${(job.rawLen / 1024).toFixed(1)} KB` +
     (m.c ? ` → ${(m.len / 1024).toFixed(1)} KB compressed` : ' (compression gave no gain, sending raw)') +
-    `\n${m.k} blocks of ${m.bs} bytes, ${g * g} code(s) per frame`;
+    `\n${m.k} blocks of ${m.bs} bytes, ${col ? '1 colour grid' : g * g + ' code(s)'} per frame`;
   advice();
 }
 
 /* A file this size takes about five minutes at the current settings. The codes
    per block value comes from our own scans (see codesPerBlock). */
 function advice() {
-  const g = +$('grid').value, fps = +$('fps').value;
-  const bytes = BS_BY_GRID[g] * g * g * fps / codesPerBlock;
+  const v = $('grid').value, fps = +$('fps').value;
+  const bytes = (v === 'c' ? BS_COLOUR : BS_BY_GRID[+v] * v * v) * fps / codesPerBlock;
   const mb = bytes * 300 / 1048576;
   $('maxSize').textContent = 'Recommended max file size: about ' +
     (mb < 1 ? Math.round(mb * 1024) + ' KB' : mb.toFixed(1) + ' MB') +
@@ -228,22 +230,82 @@ function drawCode(canvas, text, targetPx) {
   ctx.fill();
 }
 
+/* ---------- colour grid (test mode) ----------
+   One frame, in anchor-QR module units: two 25 x 25 anchor QRs at opposite
+   corners, four colour patches under the first anchor, and a 64 x 64 grid of
+   cells (2 units each, 2 bits per cell). The receiver reads both anchors with
+   the normal QR reader; their corners give a map for the whole grid, so it
+   still works when the phone is at an angle. The patches tell the receiver
+   which colour is which on this screen, in this light. */
+const CA_TEXT = 'C1', CB_TEXT = 'C2', CA = 25, CM = 6;   // CM: white margin
+const AU = 2, AW = CA * AU;                             // AU: units per anchor module
+const CELLS = 64, CELL_U = 2, FW = 195, FH = 195;
+const GRID_X = CM + AW + 5, GRID_Y = CM;
+const BX = FW - CM - AW, BY = FH - CM - AW;             // second anchor, bottom right
+const CPAL = [[0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 255]];
+const PATCH_TOP = i => GRID_X + 18 * i, PATCH_X = CM + AW / 2;   // patch i: column under the anchor
+const cssRGB = c => `rgb(${c[0]},${c[1]},${c[2]})`;
+
+/* One frame of bytes: 2-byte length, 4-byte checksum, then the text. */
+function colourBytes(text) {
+  const msg = new TextEncoder().encode(text), cap = CELLS * CELLS / 4;
+  if (msg.length > cap - 6) return null;
+  const buf = new Uint8Array(cap);
+  buf[0] = msg.length >> 8; buf[1] = msg.length & 255;
+  const crc = crc32(msg);
+  buf[2] = crc >>> 24; buf[3] = (crc >>> 16) & 255; buf[4] = (crc >>> 8) & 255; buf[5] = crc & 255;
+  buf.set(msg, 6);
+  for (let i = 6 + msg.length; i < cap; i++) buf[i] = (i * 73 + 41) & 255;   // filler, not data
+  return buf;
+}
+function drawColour(canvas, text, cssW) {
+  const buf = colourBytes(text);
+  if (!buf) return;
+  const u = 5, c = canvas.getContext('2d');     // u: pixels per unit inside the canvas
+  canvas.width = FW * u; canvas.height = FH * u;
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = Math.round(cssW * FH / FW) + 'px';
+  c.fillStyle = '#fff'; c.fillRect(0, 0, canvas.width, canvas.height);
+  for (const [txt, ox, oy] of [[CA_TEXT, CM, CM], [CB_TEXT, BX, BY]]) {
+    const q = qrcode(2, 'M'); q.addData(txt); q.make();
+    const n = q.getModuleCount();
+    c.fillStyle = '#000'; c.beginPath();
+    for (let r = 0; r < n; r++) for (let k = 0; k < n; k++)
+      if (q.isDark(r, k)) c.rect((ox + k * AU) * u, (oy + r * AU) * u, AU * u, AU * u);
+    c.fill();
+  }
+  for (let i = 0; i < 4; i++) {
+    c.fillStyle = cssRGB(CPAL[i]);
+    c.fillRect(CM * u, PATCH_TOP(i) * u, AW * u, 16 * u);
+  }
+  for (let j = 0; j < CELLS; j++) for (let i = 0; i < CELLS; i++) {
+    const k = j * CELLS + i;
+    c.fillStyle = cssRGB(CPAL[(buf[k >> 2] >> (6 - 2 * (k & 3))) & 3]);
+    c.fillRect((GRID_X + i * CELL_U) * u, (GRID_Y + j * CELL_U) * u, CELL_U * u, CELL_U * u);
+  }
+}
+
 /* Set the stage width, and rebuild the canvases when the grid size changes. */
 function syncStage() {
-  const g = +$('grid').value, stage = $('stage');
+  const v = $('grid').value, g = v === 'c' ? 1 : +v, stage = $('stage');
   stage.style.width = $('area').value + '%';
-  if (g === shownGrid) return g;
-  shownGrid = g;
+  if (v === shownGrid) return v;
+  shownGrid = v;
   stage.style.gridTemplateColumns = `repeat(${g},minmax(0,1fr))`;
   stage.style.gridTemplateRows = `repeat(${g},minmax(0,1fr))`;
   stage.replaceChildren();
   canvases = [];
   for (let i = 0; i < g * g; i++) canvases.push(stage.appendChild(document.createElement('canvas')));
-  return g;
+  return v;
 }
 function renderFrame() {
   if (!job) return;
-  const g = syncStage(), w = $('stage').getBoundingClientRect().width || 400;
+  const v = syncStage(), w = $('stage').getBoundingClientRect().width || 400;
+  if (v === 'c') {
+    drawColour(canvases[0], makeDrop(seed++), Math.max(160, Math.floor(w - 2 * PAD_PX)));
+    return;
+  }
+  const g = +v;
   const cell = Math.max(40, Math.floor((w - 2 * PAD_PX - GAP_PX * (g - 1)) / g));
   for (const c of canvases) drawCode(c, makeDrop(seed++), cell);
 }
@@ -268,7 +330,7 @@ $('stop').onclick = () => {
 };
 
 /* ---------- receiver ---------- */
-let st = null, stream = null, lastG = 0;
+let st = null, stream = null, lastG = 0, lastC = false;
 let lastDrop = 0, speed = 0, codeTick = 0;   // for the time left line
 /* Codes per block, measured by our own scans. 1.4 is the first guess. It is
    kept in the browser, so the sender tab can use the value from a past scan. */
@@ -413,12 +475,12 @@ $('cam').onclick = async () => {
 };
 function stopCam() {
   if (stream) stream.getTracks().forEach(t => t.stop());
-  stream = null; lastG = 0; missStreak = 0;
+  stream = null; lastG = 0; lastC = false; missStreak = 0;
   $('cam').disabled = false; $('cam').textContent = 'Start camera';
   $('guide').style.display = 'none';
 }
 $('clear').onclick = () => {
-  st = null; lastG = 0; missStreak = 0; framesSeen = 0; framesHit = 0;
+  st = null; lastG = 0; lastC = false; missStreak = 0; framesSeen = 0; framesHit = 0;
   lastDrop = 0; speed = 0; codeTick = 0;
   $('prog').value = 0; $('result').replaceChildren(); $('recvInfo').textContent = TIP; $('eta').textContent = '';
 };
@@ -489,19 +551,121 @@ function scanGrid(box, side, g) {
   return hits;
 }
 
+/* Frame points -> box pixels: solve the 8 numbers of the plane-to-plane map
+   (a homography), so a tilted phone still lands on the right cells. Four or
+   more points; with more points it is a least squares fit, which averages
+   out small errors in the QR corner readings. */
+function fitH(p) {
+  const M = Array.from({ length: 8 }, () => new Array(9).fill(0));
+  for (const [X, Y, x, y] of p) {
+    for (const [r, b] of [[[X, Y, 1, 0, 0, 0, -X * x, -Y * x], x],
+                          [[0, 0, 0, X, Y, 1, -X * y, -Y * y], y]])
+      for (let i = 0; i < 8; i++) {
+        for (let j = 0; j < 8; j++) M[i][j] += r[i] * r[j];
+        M[i][8] += r[i] * b;
+      }
+  }
+  for (let i = 0; i < 8; i++) {
+    let m = i;
+    for (let r = i + 1; r < 8; r++) if (Math.abs(M[r][i]) > Math.abs(M[m][i])) m = r;
+    if (Math.abs(M[m][i]) < 1e-12) return null;
+    [M[i], M[m]] = [M[m], M[i]];
+    for (let r = 0; r < 8; r++) if (r !== i) {
+      const f = M[r][i] / M[i][i];
+      for (let c = i; c <= 8; c++) M[r][c] -= f * M[i][c];
+    }
+  }
+  const h = M.map((row, i) => row[8] / row[i]);
+  return (X, Y) => {
+    const w = h[6] * X + h[7] * Y + 1;
+    return [(h[0] * X + h[1] * Y + h[2]) / w, (h[3] * X + h[4] * Y + h[5]) / w];
+  };
+}
+
+/* Read one colour frame. Each anchor QR is read from its own corner crop, so
+   the reader never has to tell two codes apart. Their corners give a map for
+   the whole frame; then each cell is matched to the nearest colour patch, and
+   the frame checksum keeps bad reads out. */
+function scanColour(box) {
+  const S = box.width, cs = Math.round(S * 0.62), o = S - cs;
+  const A = jsQR(copyTile(box, 0, 0, cs, cs), cs, cs, { inversionAttempts: 'dontInvert' });
+  if (!A || A.data !== CA_TEXT) return 0;
+  const L = A.location, tl = L.topLeftCorner, tr = L.topRightCorner, bl = L.bottomLeftCorner;
+  /* Flat map from three corners of the first anchor: exact for a turned frame,
+     and close enough to find the second anchor on a tilted one. */
+  const coarse = (a, b) => {                  // frame units -> box pixels
+    const u = (a - CM) / AW, v = (b - CM) / AW;   // anchor sits at (CM, CM)
+    return [tl.x + u * (tr.x - tl.x) + v * (bl.x - tl.x),
+            tl.y + u * (tr.y - tl.y) + v * (bl.y - tl.y)];
+  };
+  const scale = Math.hypot(tr.x - tl.x, tr.y - tl.y) / AW;   // pixels per unit
+  const d = box.data, W = box.width, H = box.height;
+  const B = jsQR(copyTile(box, o, o, cs, cs), cs, cs, { inversionAttempts: 'dontInvert' });
+  let map = coarse;
+  if (B && B.data === CB_TEXT) {
+    const Lb = B.location;
+    const pts = [[CM, CM, tl.x, tl.y], [CM + AW, CM, tr.x, tr.y], [CM, CM + AW, bl.x, bl.y],
+                 [CM + AW, CM + AW, L.bottomRightCorner.x, L.bottomRightCorner.y]];
+    for (const [X, Y, q] of [[BX, BY, Lb.topLeftCorner], [BX + AW, BY, Lb.topRightCorner],
+                             [BX, BY + AW, Lb.bottomLeftCorner], [BX + AW, BY + AW, Lb.bottomRightCorner]])
+      pts.push([X, Y, q.x + o, q.y + o]);
+    map = fitH(pts) || coarse;
+  }
+  const mean = (p, q, r) => {
+    const [x, y] = map(p, q);
+    const x0 = Math.max(0, Math.round(x - r)), x1 = Math.min(W - 1, Math.round(x + r));
+    const y0 = Math.max(0, Math.round(y - r)), y1 = Math.min(H - 1, Math.round(y + r));
+    let sr = 0, sg = 0, sb = 0, n = 0;
+    for (let yy = y0; yy <= y1; yy++) for (let xx = x0; xx <= x1; xx++) {
+      const o = (yy * W + xx) * 4; sr += d[o]; sg += d[o + 1]; sb += d[o + 2]; n++;
+    }
+    return [sr / n, sg / n, sb / n];
+  };
+  const patch = [0, 1, 2, 3].map(i => mean(PATCH_X, PATCH_TOP(i) + 8, Math.max(1, 2.5 * scale)));   // patch centres
+  const near = c => {
+    let bi = 0, bd = Infinity;
+    for (let i = 0; i < 4; i++) {
+      const p = patch[i], dd = (c[0] - p[0]) ** 2 + (c[1] - p[1]) ** 2 + (c[2] - p[2]) ** 2;
+      if (dd < bd) { bd = dd; bi = i; }
+    }
+    return bi;
+  };
+  const r = Math.max(0.5, 0.25 * scale);   // small window: cells are only a few pixels wide
+  const cap = CELLS * CELLS / 4, buf = new Uint8Array(cap);
+  for (let j = 0; j < CELLS; j++) for (let i = 0; i < CELLS; i++) {
+    const k = j * CELLS + i;
+    buf[k >> 2] |= near(mean(GRID_X + (i + 0.5) * CELL_U, GRID_Y + (j + 0.5) * CELL_U, r)) << (6 - 2 * (k & 3));
+  }
+  const len = (buf[0] << 8) | buf[1];
+  if (len < 10 || len > cap - 6) return 0;
+  const msg = buf.subarray(6, 6 + len);
+  const want = ((buf[2] << 24) | (buf[3] << 16) | (buf[4] << 8) | buf[5]) >>> 0;
+  if (crc32(msg) !== want) return 0;
+  const text = new TextDecoder().decode(msg);
+  if (!text.startsWith('LT1|')) return 0;
+  ingest(text);
+  return 1;
+}
+
 function scanFrame(ctx, w, h) {
   const side = Math.floor(Math.min(w, h) * SCAN_FRAC);
   if (side < 100) return;
   framesSeen++;
   const bx = Math.floor((w - side) / 2), by = Math.floor((h - side) / 2);
   const box = ctx.getImageData(bx, by, side, side);
+  /* A colour frame seen just now: look for it first, it is one QR to find. */
+  if (lastC) {
+    if (scanColour(box)) { framesHit++; missStreak = 0; return; }
+    if (++missStreak > 40) { lastC = false; missStreak = 0; }
+  }
   let bestG = 0, best = 0;
   for (const g of gridsToTry()) {
     const hits = scanGrid(box, side, g);
     if (hits > best) { best = hits; bestG = g; }
     if (st && st.done) return;
   }
-  if (best) { framesHit++; lastG = bestG; missStreak = 0; }  // lock the layout that works
+  if (best) { framesHit++; lastG = bestG; lastC = false; missStreak = 0; }  // lock the layout that works
+  else if (scanColour(box)) { framesHit++; lastC = true; lastG = 0; missStreak = 0; }
   else if (lastG && ++missStreak > 40) { lastG = 0; missStreak = 0; }  // lost it: search all again
 }
 
