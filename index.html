@@ -76,6 +76,7 @@ progress{width:100%;height:14px;margin-top:10px}
     <input type="range" id="fps" min="1" max="10" value="4">
     <div id="sendInfo" class="info">Choose a file to begin.</div>
     <div id="maxSize" class="info"></div>
+    <div id="colHint" class="info" hidden>Colour grid reads best with the phone held straight and close. Keep the tilt under about 5°.</div>
   </div>
   <div id="stage" class="stage"></div>
 </section>
@@ -97,6 +98,7 @@ progress{width:100%;height:14px;margin-top:10px}
     <div id="eta" class="info"></div>
     <progress id="prog" value="0" max="1"></progress>
     <div id="recvInfo" class="info">Point the camera at the sender's grid and fit the codes inside the dashed box.</div>
+    <div id="recvHint" class="info" hidden>Colour grid: hold the phone straight and close. Keep the tilt under about 5°.</div>
     <div id="result"></div>
   </div>
   <canvas id="cv" hidden></canvas>
@@ -209,6 +211,7 @@ function build() {
    per block value comes from our own scans (see codesPerBlock). */
 function advice() {
   const v = $('grid').value, fps = +$('fps').value;
+  $('colHint').hidden = v !== 'c';
   const bytes = (v === 'c' ? BS_COLOUR : BS_BY_GRID[+v] * v * v) * fps / codesPerBlock;
   const mb = bytes * 300 / 1048576;
   $('maxSize').textContent = 'Recommended max file size: about ' +
@@ -495,11 +498,13 @@ $('cam').onclick = async () => {
 function stopCam() {
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; lastG = 0; lastC = false; missStreak = 0;
+  $('recvHint').hidden = true;
   $('cam').disabled = false; $('cam').textContent = 'Start camera';
   $('guide').style.display = 'none';
 }
 $('clear').onclick = () => {
   st = null; lastG = 0; lastC = false; missStreak = 0; framesSeen = 0; framesHit = 0;
+  $('recvHint').hidden = true;
   lastDrop = 0; speed = 0; codeTick = 0;
   $('prog').value = 0; $('result').replaceChildren(); $('recvInfo').textContent = TIP; $('eta').textContent = '';
 };
@@ -686,6 +691,7 @@ function scanFrame(ctx, w, h) {
   if (best) { framesHit++; lastG = bestG; lastC = false; missStreak = 0; }  // lock the layout that works
   else if (scanColour(box)) { framesHit++; lastC = true; lastG = 0; missStreak = 0; }
   else if (lastG && ++missStreak > 40) { lastG = 0; missStreak = 0; }  // lost it: search all again
+  $('recvHint').hidden = !lastC;
 }
 
 /* ---------- tabs ---------- */
