@@ -32,25 +32,28 @@ pinned CDNs with SRI, and does not use any of them.
 
 ## Render-and-decode results
 
-Last run of `node test/render-decode.mjs` (about 27 s). File 1200 bytes
-(k: QR 10, colour 5). Camera frame 640 x 640, sender card 500 px in the 550 px
-guide box. The 15° test uses a larger frame so the turned card still fits in
-the guide box. Pass means the file arrived and the SHA-256 matched.
+Last run of `node test/render-decode.mjs` (about 82 s). File 1200 bytes
+(k: QR 10, colour 5). Camera frames 640 x 640 and 1280 x 1280. The sender card
+is centred in the guide box and scales with the frame: 500 px at 640 and
+1000 px at 1280. For the 15° rotation the card is smaller, so the turned card
+fits inside the guide box of that exact frame size: 445 px at 640 and 894 px
+at 1280. Pass means the file arrived and the SHA-256 matched.
 
-| Transform | QR grid | Colour grid | Pass rate |
-|---|---|---|---|
-| plain | PASS (18 droplets, 15 frames) | PASS (8 droplets, 8 frames) | 2/2 |
-| rotate 15° | FAIL (6 droplets read from 60 frames) | PASS (8 droplets, 8 frames) | 1/2 |
-| blur 2 px Gaussian | FAIL (0 droplets from 60 frames) | PASS (8 droplets, 8 frames) | 1/2 |
-| brightness +30% | PASS (18, 15) | PASS (8, 8) | 2/2 |
-| brightness -30% | PASS (18, 15) | PASS (8, 8) | 2/2 |
-| offset 1 px | PASS (18, 15) | PASS (8, 8) | 2/2 |
+| Transform | 640 x 640 | 1280 x 1280 |
+|---|---|---|
+| plain | QR PASS (18 droplets, 15 frames), colour PASS (8, 8) | QR PASS (18, 15), colour PASS (8, 8) |
+| rotate 15° | QR FAIL (7 droplets from 60 frames), colour PASS (8, 8) | QR FAIL (0 droplets from 60 frames), colour PASS (8, 8) |
+| blur 2 px Gaussian | QR FAIL (0 droplets from 60 frames), colour PASS (8, 8) | QR PASS (18, 15), colour PASS (8, 8) |
+| brightness +30% | QR PASS (18, 15), colour PASS (8, 8) | QR PASS (18, 15), colour PASS (8, 8) |
+| brightness -30% | QR PASS (18, 15), colour PASS (8, 8) | QR PASS (18, 15), colour PASS (8, 8) |
+| offset 1 px | QR PASS (18, 15), colour PASS (8, 8) | QR PASS (18, 15), colour PASS (8, 8) |
 
-Two checks fail, both in the QR grid: under a 15° rotation it read only 6 of
-60 frames, and under a 2 px blur it read no droplets. The colour grid passed
-every transform at its default cell size (about 7.1 camera pixels per cell), so
-the cell-size sweep did not run. These are results from the pixel test, not
-from a real camera.
+3 of 24 checks fail, all in the QR grid. The 2 px blur fails at 640 but passes
+at 1280: the blur is a fixed 2 px, so it is milder for the bigger code modules.
+The 15° rotation still fails at 1280, where it read no droplets from 60 frames.
+The colour grid passed every transform at both camera sizes, so the cell-size
+sweep did not run. These are results from the pixel test, not from a real
+camera.
 
 ## Colour grid cell size
 
