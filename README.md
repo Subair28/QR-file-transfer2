@@ -30,6 +30,28 @@ The packages in `package.json` (`@napi-rs/canvas`, `jsqr`, `qrcode-generator`)
 are for tests only. The app has no build step, loads its two libraries from
 pinned CDNs with SRI, and does not use any of them.
 
+## Render-and-decode results
+
+Last run of `node test/render-decode.mjs` (about 27 s). File 1200 bytes
+(k: QR 10, colour 5). Camera frame 640 x 640, sender card 500 px in the 550 px
+guide box. The 15° test uses a larger frame so the turned card still fits in
+the guide box. Pass means the file arrived and the SHA-256 matched.
+
+| Transform | QR grid | Colour grid | Pass rate |
+|---|---|---|---|
+| plain | PASS (18 droplets, 15 frames) | PASS (8 droplets, 8 frames) | 2/2 |
+| rotate 15° | FAIL (6 droplets read from 60 frames) | PASS (8 droplets, 8 frames) | 1/2 |
+| blur 2 px Gaussian | FAIL (0 droplets from 60 frames) | PASS (8 droplets, 8 frames) | 1/2 |
+| brightness +30% | PASS (18, 15) | PASS (8, 8) | 2/2 |
+| brightness -30% | PASS (18, 15) | PASS (8, 8) | 2/2 |
+| offset 1 px | PASS (18, 15) | PASS (8, 8) | 2/2 |
+
+Two checks fail, both in the QR grid: under a 15° rotation it read only 6 of
+60 frames, and under a 2 px blur it read no droplets. The colour grid passed
+every transform at its default cell size (about 7.1 camera pixels per cell), so
+the cell-size sweep did not run. These are results from the pixel test, not
+from a real camera.
+
 ## Colour grid cell size
 
 The colour grid has 48 x 48 cells in a 211-unit square frame. It needs one cell
@@ -44,9 +66,18 @@ the viewport width minus 38 px (body padding 8 px and card padding plus border
 700 px the stage is the second column of the 1000 px-wide layout (230 px
 column, 12 px gap), again capped by `calc(100vh - 150px)`. The colour canvas is
 the stage width minus 8 px (stage padding 4 px a side), and one cell is
-`3 / 211` of that canvas width. The test prints the numbers for 360, 390, 430
-(assumed heights 800, 844, 932) and 1280 (height 800). On the phone widths the
-colour grid needs a larger stage on that device.
+`3 / 211` of that canvas width. The area slider is 100%.
+
+| Viewport (assumed height) | Stage width | Canvas width | One colour cell |
+|---|---|---|---|
+| 360 x 800 | 322 px | 314 px | 4.46 px, under 6 px: warning |
+| 390 x 844 | 352 px | 344 px | 4.89 px, under 6 px: warning |
+| 430 x 932 | 392 px | 384 px | 5.46 px, under 6 px: warning |
+| 1280 x 800 | 650 px | 642 px | 9.13 px |
+
+On the three phone widths the colour grid needs a larger stage on that device.
+The stage width is an estimate from the CSS, not a measurement on a real
+device; the sender's own warning uses the real laid-out stage width.
 
 ## Foreign droplets and checksum failures
 
