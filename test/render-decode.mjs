@@ -94,6 +94,10 @@ const run = code => vm.runInContext(code, sandbox);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const sha256 = buf => createHash('sha256').update(buf).digest('hex');
 
+/* Camera frame sizes to test: 640 x 640 is the small frame, 1280 x 1280 is a
+   realistic phone camera resolution. */
+const CAMERA_SIZES = [640, 1280];
+
 /* Deterministic pseudo-random bytes, so a run can be repeated. */
 function seededBytes(n, seed) {
   let a = seed >>> 0;
@@ -258,26 +262,47 @@ function cellCss(vw, vh) {
 run('__ctx = cv.getContext("2d");');
 const FILE = seededBytes(1200, 20261228);
 const results = [];
-console.log(`render-and-decode test: file 1200 bytes (k: QR ${(await prepare('2', 'render test.bin', FILE)).k}, colour ${(await prepare('c', 'render test.bin', FILE)).k}); camera 640 x 640, sender card 500 px centred in the 550 px guide box (rotation uses a larger frame so the turned card still fits)`);
+console.log(`render-and-decode test: file 1200 bytes (k: QR ${(await prepare('2', 'render test.bin', FILE)).k}, colour ${(await prepare('c', 'render test.bin', FILE)).k}); camera frames ${CAMERA_SIZES.join(' and ')}; sender card scaled to the frame and centred in the guide box (smaller for rotation so the turned card fits)`);
 
-const RENDER_BUDGET_MS = 150000;
-for (const tr of TRANSFORMS) {
-  for (const mode of ['2', 'c']) {
-    if (Date.now() - T0 > RENDER_BUDGET_MS) {
-      results.push({ mode, transform: tr.name, ok: null, note: 'skipped (budget)' });
-      continue;
+/* Camera frame sizes to test. 640 x 640 is the small frame, 1280 x 1280 is a
+   realistic phone camera resolution. The card fills the same part of the frame
+   at both sizes (500 px at 640, 1000 px at 1280). For the 15 deg rotation the
+   card is smaller, so the turned card still fits inside the guide box of a
+   frame of that exact size. */
+const RENDER_BUDGET_MS = 220000;
+function cardFor(F, transform) {
+  if (transform.opts.rotate) return Math.max(160, Math.floor(0.86 * F / 1.225) - 4);
+  return Math.round(500 * F / 640);
+}
+for (const F of CAMERA_SIZES) {
+  console.log(`\nCamera frame ${F} x ${F}:`);
+  for (const tr of TRANSFORMS) {
+    for (const mode of ['2', 'c']) {
+      if (Date.now() - T0 > RENDER_BUDGET_MS) {
+        results.push({ F, mode, transform: tr.name, ok: null, note: 'skipped (budget)' });
+        continue;
+      }
+      const cardSide = cardFor(F, tr);
+      const r = await trial(mode, FILE, tr, { F, cardSide });
+      results.push({ F, mode, transform: tr.name, cardSide, ...r });
+      console.log(`  ${mode === 'c' ? 'colour' : 'QR    '} | ${tr.name.padEnd(20)} | card ${String(cardSide).padStart(4)} px | ${r.ok ? 'PASS' : 'FAIL'} | droplets ${String(r.droplets).padStart(2)}/${r.k} | frames shown ${String(r.frames).padStart(3)} | ${(r.ms / 1000).toFixed(1)} s | ${r.msg}`);
     }
-    const r = await trial(mode, FILE, tr);
-    results.push({ mode, transform: tr.name, ...r });
-    console.log(`  ${mode === 'c' ? 'colour' : 'QR    '} | ${tr.name.padEnd(20)} | ${r.ok ? 'PASS' : 'FAIL'} | droplets ${String(r.droplets).padStart(2)}/${r.k} | frames shown ${String(r.frames).padStart(3)} | ${(r.ms / 1000).toFixed(1)} s | ${r.msg}`);
+  }
+  console.log(`  Pass rate per transform at ${F} x ${F} (QR grid + colour grid = 2 checks):`);
+  for (const tr of TRANSFORMS) {
+    const rs = results.filter(r => r.F === F && r.transform === tr.name);
+    const pass = rs.filter(r => r.ok === true).length, fail = rs.filter(r => r.ok === false).length, skip = rs.filter(r => r.ok === null).length;
+    console.log(`    ${tr.name.padEnd(20)} ${pass}/2 passed${fail ? `, ${fail} failed` : ''}${skip ? `, ${skip} skipped` : ''}`);
   }
 }
 
-console.log('\nPass rate per transform (QR grid + colour grid = 2 checks):');
+console.log('\nPass rate per transform, 640 vs 1280 camera frame (each mode is one check):');
 for (const tr of TRANSFORMS) {
-  const rs = results.filter(r => r.transform === tr.name);
-  const pass = rs.filter(r => r.ok === true).length, fail = rs.filter(r => r.ok === false).length, skip = rs.filter(r => r.ok === null).length;
-  console.log(`  ${tr.name.padEnd(20)} ${pass}/2 passed${fail ? `, ${fail} failed` : ''}${skip ? `, ${skip} skipped` : ''}`);
+  const row = CAMERA_SIZES.map(F => {
+    const rs = results.filter(r => r.F === F && r.transform === tr.name);
+    return `${F}: ${rs.map(r => r.mode === 'c' ? 'colour ' : 'QR ').join('') && rs.map(r => (r.mode === 'c' ? 'colour ' : 'QR ') + (r.ok ? 'PASS' : r.ok === false ? 'FAIL' : 'skip')).join(', ')}`;
+  }).join(' | ');
+  console.log(`  ${tr.name.padEnd(20)} ${row}`);
 }
 
 console.log('\nColour cell size on screen (CSS pixels, area slider 100%, assumed viewport heights):');
@@ -288,19 +313,20 @@ for (const [vw, vh] of [[360, 800], [390, 844], [430, 932], [1280, 800]]) {
 }
 
 /* If colour fails a transform, sweep the camera-pixel cell size to find where it breaks. */
-const failed = results.filter(r => r.mode === 'c' && r.ok === false);
-if (failed.length) {
-  console.log('\nColour cell-size sweep (camera pixels per cell; card width = cell * FW / CELL_U):');
+const failedNames = [...new Set(results.filter(r => r.mode === 'c' && r.ok === false).map(r => r.transform))];
+if (failedNames.length) {
+  console.log('\nColour cell-size sweep (camera pixels per cell; card width = cell * FW / CELL_U; frame large enough to hold the card):');
   const SWEEP_BUDGET_MS = 45000, SWEEP_T0 = Date.now();
   const sizes = [9, 8, 7, 6, 5, 4];      // camera pixels per colour cell, at most 6 steps
   const FW = run('FW'), CELL_U = run('CELL_U');
-  for (const f of failed) {
-    const tr = TRANSFORMS.find(t => t.name === f.transform);
-    console.log(`  transform: ${f.transform}`);
+  for (const name of failedNames) {
+    const tr = TRANSFORMS.find(t => t.name === name);
+    console.log(`  transform: ${name}`);
     for (const cellPx of sizes) {
       if (Date.now() - SWEEP_T0 > SWEEP_BUDGET_MS) { console.log(`    cell ${cellPx} px: skipped (sweep budget ${SWEEP_BUDGET_MS / 1000} s reached)`); continue; }
       const cardSide = Math.round(cellPx * FW / CELL_U);
-      const r = await trial('c', FILE, tr, { cardSide, frameCap: 60 });
+      const F = Math.max(640, Math.ceil(cardSide * 1.25 / 0.86));
+      const r = await trial('c', FILE, tr, { cardSide, F, frameCap: 60 });
       console.log(`    cell ${cellPx} px: ${r.ok ? 'PASS' : 'FAIL'} (droplets ${r.droplets}/${r.k}, frames shown ${r.frames}, ${(r.ms / 1000).toFixed(1)} s)`);
     }
   }
