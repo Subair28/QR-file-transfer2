@@ -68,7 +68,7 @@ progress{width:100%;height:14px;margin-top:10px}
       <option value="1">1 (single code, largest)</option>
       <option value="2" selected>2 x 2 (4 codes)</option>
       <option value="3">3 x 3 (9 codes)</option>
-      <option value="c">Colour grid (test, 64 x 64 cells)</option>
+      <option value="c">Colour grid (test, 48 x 48 cells)</option>
     </select>
     <label>Grid size on screen: <span id="areaV">100</span>%</label>
     <input type="range" id="area" min="60" max="100" value="100">
@@ -107,7 +107,7 @@ const $ = id => document.getElementById(id);
 // Bytes per code, by codes-per-frame. Smaller payloads make codes much easier
 // for a camera to read, so every grid size stays usable.
 const BS_BY_GRID = { 1: 256, 2: 128, 3: 64 };
-const BS_COLOUR = 512;     // bytes per colour frame (one frame per droplet)
+const BS_COLOUR = 256;     // bytes per colour frame (one frame per droplet)
 const MAXP = 1280;         // longest side of the camera frame we decode
 const SCAN_FRAC = 0.86;    // the dashed box covers this part of the short side
 const MIN_CELL = 80;       // smallest cell, in camera pixels, worth decoding
@@ -241,15 +241,17 @@ function drawCode(canvas, text, targetPx) {
 
 /* ---------- colour grid (test mode) ----------
    One frame, in anchor-QR module units: two 25 x 25 anchor QRs at opposite
-   corners, four colour patches under the first anchor, and a 64 x 64 grid of
-   cells (2 units each, 2 bits per cell). The receiver reads both anchors with
+   corners, four colour patches under the first anchor, and a 48 x 48 grid of
+   cells (3 units each, 2 bits per cell). Big cells keep working when the
+   phone is tilted. The receiver reads both anchors with
    the normal QR reader; their corners give a map for the whole grid, so it
    still works when the phone is at an angle. The patches tell the receiver
    which colour is which on this screen, in this light. */
 const CA_TEXT = 'C1', CB_TEXT = 'C2', CA = 25, CM = 6;   // CM: white margin
 const AU = 2, AW = CA * AU;                             // AU: units per anchor module
-const CELLS = 64, CELL_U = 2, FW = 195, FH = 195;
+const CELLS = 48, CELL_U = 3;                           // cells per side, units per cell
 const GRID_X = CM + AW + 5, GRID_Y = CM;
+const FW = GRID_X + CELLS * CELL_U + CM, FH = FW;       // frame size, in units
 const BX = FW - CM - AW, BY = FH - CM - AW;             // second anchor, bottom right
 const CPAL = [[0, 0, 0], [255, 255, 255], [255, 0, 0], [0, 255, 255]];
 const PATCH_TOP = i => GRID_X + 18 * i, PATCH_X = CM + AW / 2;   // patch i: column under the anchor
