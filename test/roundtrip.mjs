@@ -251,6 +251,38 @@ async function testPerModeCodes() {
   console.log(`ok  codes per block is kept per mode (QR ${savedQr}, colour ${savedC})`);
 }
 
+/* A new transfer that starts while the old finish() awaits the unzip must win. */
+async function testFinishRace() {
+  const rng = makeRng(555);
+  const original = Buffer.concat([Buffer.from('A'.repeat(3000)), randomBytes(200)]);
+  const old = await prepare('2', 'old file.txt', original);
+  assert.equal(run('job.meta.c'), 1, 'the test file must be compressed, so finish() awaits');
+  els.cam.textContent = 'Camera on';
+  const used = new Set();
+  const seedOf = () => {
+    for (;;) { const s = 1 + Math.floor(rng() * old.k * 30); if (!used.has(s)) { used.add(s); return s; } }
+  };
+  let fed = 0;
+  while (!stDone() && fed < old.k * 14) { feed(dropText(seedOf()), 'qr'); fed++; }
+  assert.ok(stDone(), 'the old transfer must reach finish()');
+  // finish() is now suspended in await gunz(). Start a new transfer right away.
+  const next = await prepare('c', 'new file.txt', randomBytes(3000));
+  feed(dropText(1), 'c');
+  assert.equal(run('st.done'), false);
+  assert.equal(els.result.childNodes.length, 0, 'the old finish must not write into the new transfer');
+  assert.equal(els.cam.textContent, 'Camera on', 'the old finish must not stop the camera');
+  await sleep(100);                             // let the old unzip settle
+  assert.equal(run('st.done'), false, 'the old finish must not mark the new transfer done');
+  assert.equal(run('st.bad'), 0);
+  assert.equal(els.result.childNodes.length, 0, 'the old finish must not show a result for the new transfer');
+  assert.equal(els.cam.textContent, 'Camera on', 'the old finish must not stop the camera after the await');
+  await drive('c', next.k, rng, { injectBad: true });
+  assert.equal(els.result.childNodes[0].className, 'good');
+  const out = Buffer.from(await lastBlob.arrayBuffer());
+  assert.equal(sha256(out), sha256(next.raw), 'the new file must arrive intact');
+  console.log('ok  a new transfer during the old finish() keeps its own state, result and camera');
+}
+
 const qr = await testRoundTrip('2', 'QR');
 console.log(`ok  QR grid: random droplets, 1 corrupted droplet, SHA-256 matches (${qr.fed} droplets, k=${qr.k})`);
 const col = await testRoundTrip('c', 'colour');
@@ -259,4 +291,5 @@ await testPerModeCodes();
 await testLongName();
 await testFailedChecksumRecovery();
 await testNewKeyResetsState();
+await testFinishRace();
 console.log('all tests passed');

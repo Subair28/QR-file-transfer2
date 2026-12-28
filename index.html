@@ -522,26 +522,29 @@ setInterval(() => {
   $('eta').textContent = etaText();
 }, 1000);
 async function finish() {
-  st.done = true;
+  const s = st;   // this transfer; a new key can replace st while we unzip
+  s.done = true;
   $('eta').textContent = '';
   const res = $('result'); res.replaceChildren();
   const msg = document.createElement('p');
   res.appendChild(msg);
   let out = null, ok = false;
   try {
-    const data = new Uint8Array(st.len);
-    st.blocks.forEach((b, i) => data.set(b.subarray(0, Math.min(st.bs, st.len - i * st.bs)), i * st.bs));
-    out = st.c ? await gunz(data) : data;
-    ok = crc32(out) === st.crc;
+    const data = new Uint8Array(s.len);
+    s.blocks.forEach((b, i) => data.set(b.subarray(0, Math.min(s.bs, s.len - i * s.bs)), i * s.bs));
+    out = s.c ? await gunz(data) : data;
+    ok = crc32(out) === s.crc;
   } catch (e) { ok = false; }
+  /* A new transfer took over during the await: leave its state and UI alone. */
+  if (st !== s) return;
   msg.className = ok ? 'good' : 'bad';
   if (ok) {
     msg.textContent = 'Checksum OK. File received.';
-    cpb[st.mode] = Math.min(4, Math.max(1.3, st.count / st.k));   // exact value for this whole file
-    cpbMeasured[st.mode] = true;
-    try { localStorage.setItem(st.mode === 'c' ? 'qrCodesPerBlock-colour' : 'qrCodesPerBlock', cpb[st.mode].toFixed(2)); } catch (e) {}
+    cpb[s.mode] = Math.min(4, Math.max(1.3, s.count / s.k));   // exact value for this whole file
+    cpbMeasured[s.mode] = true;
+    try { localStorage.setItem(s.mode === 'c' ? 'qrCodesPerBlock-colour' : 'qrCodesPerBlock', cpb[s.mode].toFixed(2)); } catch (e) {}
     advice();
-    let name = 'received.bin'; try { name = decodeURIComponent(st.name); } catch (e) {}
+    let name = 'received.bin'; try { name = decodeURIComponent(s.name); } catch (e) {}
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([out])); a.download = name;
     a.textContent = `Download ${name}`;
@@ -557,12 +560,13 @@ async function finish() {
   keep.onclick = () => {
     /* Drop the bad blocks and keep the camera on. Clean droplets of this file
        build it again from the start; a new transfer also resets by itself. */
+    if (st !== s) return;
     st = null; lastDrop = 0; speed = 0; codeTick = 0;
     $('result').replaceChildren(); $('prog').value = 0; $('eta').textContent = '';
     $('recvInfo').textContent = TIP;
   };
   const again = document.createElement('button'); again.textContent = 'Start again';
-  again.onclick = () => { stopCam(); clearRecv(); };
+  again.onclick = () => { if (st !== s) return; stopCam(); clearRecv(); };
   row.appendChild(keep); row.appendChild(again);
   res.appendChild(row);
 }
