@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>QR File Transfer</title>
 <meta name="claude:search" content="Prototype one-way file transfer by animated QR code grids. Sender page shows a slideshow of fountain-coded QR codes from a chosen file. Receiver page scans them with the camera and rebuilds the file for download. Works on phones and laptops.">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js" integrity="sha384-mZT2gIty7ZDdOGkxfP6joZcYdMW1Jvj9dRlfpTmaJAKKXTqzygtB22k7FLe+KZC1" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js" integrity="sha384-hStSInNIZ8ljtOVrmrgf7zdHMapaLBWoSnPTtF0nzsybp4+LuhDz6sHuEVpWIX8o" crossorigin="anonymous"></script>
 <style>
 :root{--bg:#f6f6f4;--fg:#1d1d1b;--mut:#6b6b66;--card:#fff;--acc:#2b6cb0;--line:#dcdcd6;box-sizing:border-box}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--fg:#eee;--mut:#9a9a94;--card:#222220;--acc:#6aa6e8;--line:#3a3a36}}
@@ -114,6 +114,7 @@ const MAXP = 1280;         // longest side of the camera frame we decode
 const SCAN_FRAC = 0.86;    // the dashed box covers this part of the short side
 const MIN_CELL = 80;       // smallest cell, in camera pixels, worth decoding
 const TILE_PAD = 0.06;     // slack around a cell, inside the code's white margin
+const LOCK_MISS = 120;     // frames with no hit before the saved layout is opened again
 const PAD_PX = 4, GAP_PX = 4, QR_BORDER = 3;   // PAD_PX and GAP_PX match .stage in the CSS
 
 /* ---------- helpers ---------- */
@@ -163,7 +164,8 @@ function makeDrop(s) {
   const m = job.meta;
   const data = new Uint8Array(m.bs);
   for (const i of neighbors(s, m.k)) xor(data, job.blocks[i]);
-  return ['LT1', s, m.k, m.bs, m.len, m.c, m.crc, m.name, b64(data)].join('|');
+  /* LT2 adds crc32(data), so the receiver can throw away a bad droplet alone. */
+  return ['LT2', s, m.k, m.bs, m.len, m.c, m.crc, m.name, crc32(data), b64(data)].join('|');
 }
 
 async function loadJob(f) {
@@ -191,33 +193,82 @@ function build() {
     job.blocks.push(b);
   }
   seed = 1;
-  /* A colour frame holds a fixed number of characters. If the name is so long
-     that a frame cannot hold it, say so and do not start. */
-  if (col && new TextEncoder().encode(makeDrop(9999999)).length > CELLS * CELLS / 4 - 6) {
-    $('start').disabled = true; $('stop').disabled = true;
-    stage.replaceChildren(); canvases = []; shownGrid = 0;
-    $('sendInfo').textContent = `${decodeURIComponent(m.name)}: the file name is too long for the colour grid. Shorten the name, or choose another Codes per frame option.`;
-    advice();
-    return;
+  /* A colour frame holds a fixed number of characters. A long or non-ASCII
+     name is cut down to fit, keeping the extension when there is room. If
+     even one character cannot fit, say so and do not start. */
+  m.shortened = false;
+  if (col) {
+    const cap = CELLS * CELLS / 4 - 6;
+    const overhead = ['LT2', 999999999, m.k, m.bs, m.len, m.c, m.crc, '',
+      crc32(new Uint8Array(m.bs)), b64(new Uint8Array(m.bs))].join('|').length;
+    const budget = cap - overhead;
+    const fitted = budget >= 1 ? fitName(safeName(m.name), budget) : '';
+    if (!fitted) {
+      $('start').disabled = true; $('stop').disabled = true;
+      stage.replaceChildren(); canvases = []; shownGrid = 0;
+      $('sendInfo').textContent = `${safeName(m.name)}: the file name cannot fit in the colour grid. Choose another Codes per frame option, or rename the file and choose it again.`;
+      advice();
+      return;
+    }
+    m.shortened = encodeURIComponent(fitted) !== m.name;
+    m.name = encodeURIComponent(fitted);
+    if (makeDrop(999999999).length > cap) {   // last check: the frame must hold it
+      $('start').disabled = true; $('stop').disabled = true;
+      stage.replaceChildren(); canvases = []; shownGrid = 0;
+      $('sendInfo').textContent = 'The file name cannot fit in the colour grid. Choose another Codes per frame option.';
+      advice();
+      return;
+    }
   }
   $('start').disabled = false;
-  $('sendInfo').textContent = `${decodeURIComponent(m.name)}: ${(job.rawLen / 1024).toFixed(1)} KB` +
+  $('sendInfo').textContent = `${safeName(m.name)}: ${(job.rawLen / 1024).toFixed(1)} KB` +
     (m.c ? ` → ${(m.len / 1024).toFixed(1)} KB compressed` : ' (compression gave no gain, sending raw)') +
-    `\n${m.k} blocks of ${m.bs} bytes, ${col ? '1 colour grid' : g * g + ' code(s)'} per frame`;
+    `\n${m.k} blocks of ${m.bs} bytes, ${col ? '1 colour grid' : g * g + ' code(s)'} per frame` +
+    (m.shortened ? '\nThe file name was shortened to fit the colour grid.' : '');
   advice();
 }
+const safeName = enc => { try { return decodeURIComponent(enc); } catch (e) { return enc; } };
+/* Cut a file name down so its encoded form fits in budget bytes. It never
+   splits a multi-byte character, and it keeps the extension when there is
+   room for it. Returns '' if even one character cannot fit. */
+function fitName(name, budget) {
+  if (encodeURIComponent(name).length <= budget) return name;
+  const dot = name.lastIndexOf('.');
+  let ext = dot > 0 ? name.slice(dot) : '';
+  if (encodeURIComponent(ext).length > Math.min(16, budget - 1)) ext = '';
+  const room = budget - encodeURIComponent(ext).length;
+  const base = ext ? name.slice(0, dot) : name;
+  let out = '', used = 0;
+  for (const ch of base) {
+    const n = encodeURIComponent(ch).length;
+    if (used + n > room) break;
+    out += ch; used += n;
+  }
+  return out + ext;
+}
 
-/* A file this size takes about five minutes at the current settings. The codes
-   per block value comes from our own scans (see codesPerBlock). */
+/* Codes per block, measured by our own scans. 1.4 is the first guess. Each
+   mode keeps its own value (qr grid and colour grid), because a colour frame
+   carries a different number of bytes per droplet. Values are kept in the
+   browser, so the sender tab can use the value from a past scan of that mode. */
+const cpb = { qr: 1.4, c: 1.4 }, cpbMeasured = { qr: false, c: false };
+try {
+  const v = +localStorage.getItem('qrCodesPerBlock');
+  if (v > 1) { cpb.qr = v; cpbMeasured.qr = true; }
+  const vc = +localStorage.getItem('qrCodesPerBlock-colour');
+  if (vc > 1) { cpb.c = vc; cpbMeasured.c = true; }
+} catch (e) { /* no storage, keep the guess */ }
+/* A file this size takes about five minutes at the current settings. */
 function advice() {
   const v = $('grid').value, fps = +$('fps').value;
   $('colHint').hidden = v !== 'c';
-  const bytes = (v === 'c' ? BS_COLOUR : BS_BY_GRID[+v] * v * v) * fps / codesPerBlock;
+  const mode = v === 'c' ? 'c' : 'qr';
+  const bytes = (v === 'c' ? BS_COLOUR : BS_BY_GRID[+v] * v * v) * fps / cpb[mode];
   const mb = bytes * 300 / 1048576;
   $('maxSize').textContent = 'Recommended max file size: about ' +
     (mb < 1 ? Math.round(mb * 1024) + ' KB' : mb.toFixed(1) + ' MB') +
     ' at these settings.' +
-    (measured ? ` Based on your last scan: ${codesPerBlock.toFixed(1)} codes per block.` : '') +
+    (cpbMeasured[mode] ? ` Based on your last scan: ${cpb[mode].toFixed(1)} codes per block.` : '') +
     ' Bigger files can take many minutes.';
 }
 $('file').onchange = e => { const f = e.target.files[0]; if (f) loadJob(f); };
@@ -354,56 +405,84 @@ $('stop').onclick = () => {
 /* ---------- receiver ---------- */
 let st = null, stream = null, lastG = 0, lastC = false;
 let lastDrop = 0, speed = 0, codeTick = 0;   // for the time left line
-/* Codes per block, measured by our own scans. 1.4 is the first guess. It is
-   kept in the browser, so the sender tab can use the value from a past scan. */
-let codesPerBlock = 1.4, measured = false;
-try {
-  const v = +localStorage.getItem('qrCodesPerBlock');
-  if (v > 1) { codesPerBlock = v; measured = true; }
-} catch (e) { /* no storage, keep the guess */ }
 let framesSeen = 0, framesHit = 0, missStreak = 0, ticks = 0;   // scan stats for the user
 const TIP = "Point the camera at the sender's grid and fit the codes inside the dashed box.";
 const stats = () => `\nFrames checked: ${framesSeen}, with a code: ${framesHit}`;
 const cv = $('cv');
 const ctx = cv.getContext('2d', { willReadFrequently: true });
 
-
+/* Droplets that still wait for a block sit in one set per block number. A
+   solved block then touches only the droplets that really contain it. */
+function indexDrop(d) {
+  for (const i of d.nb) {
+    let set = st.byBlock.get(i);
+    if (!set) st.byBlock.set(i, set = new Set());
+    set.add(d);
+  }
+}
 function addDrop(s, payload) {
   const nb = new Set(neighbors(s, st.k)), data = payload.slice();
   for (const i of [...nb]) if (st.blocks[i]) { xor(data, st.blocks[i]); nb.delete(i); }
   if (nb.size === 0) return;
   const d = { nb, data };
-  if (nb.size === 1) resolve(d); else st.pending.push(d);
+  if (nb.size === 1) resolve(d); else indexDrop(d);
 }
 function resolve(d) {
   const q = [d];
   while (q.length) {
     const cur = q.pop();
     if (cur.nb.size !== 1) continue;
-    const i = [...cur.nb][0];
-    if (st.blocks[i]) { cur.nb.delete(i); continue; }
-    st.blocks[i] = cur.data; st.known++; cur.nb.delete(i);
-    for (const p of st.pending) if (p.nb.has(i)) {
+    const i = cur.nb.values().next().value;
+    cur.nb.delete(i);
+    if (st.blocks[i]) continue;
+    st.blocks[i] = cur.data; st.known++;
+    const waiting = st.byBlock.get(i);
+    st.byBlock.delete(i);
+    if (!waiting) continue;
+    for (const p of waiting) {
+      if (p === cur || !p.nb.has(i)) continue;
       p.nb.delete(i); xor(p.data, cur.data);
       if (p.nb.size === 1) q.push(p);
     }
-    st.pending = st.pending.filter(p => p.nb.size > 1);
   }
 }
-function ingest(text) {
+/* One droplet: LT2|seed|k|bs|len|compressed|file-crc|name|data-crc|base64.
+   A droplet whose data fails its own CRC is dropped and counted. */
+function ingest(text, mode) {
   const p = text.split('|');
-  if (p[0] !== 'LT1' || p.length !== 9 || (st && st.done)) return;
-  const s = +p[1], m = { k: +p[2], bs: +p[3], len: +p[4], c: +p[5], crc: +p[6], name: p[7] };
-  const key = `${m.crc}-${m.len}-${m.k}`;
-  if (!st || st.key !== key) {
-    st = { key, ...m, blocks: new Array(m.k), known: 0, pending: [], seen: new Set(), count: 0, done: false };
+  if (p[0] !== 'LT2' || p.length !== 10) return;
+  const s = +p[1], k = +p[2], bs = +p[3], len = +p[4], c = +p[5], fcrc = +p[6], name = p[7], dcrc = +p[8];
+  if (!(Number.isInteger(s) && s >= 0 && k > 0 && k <= 200000 && bs > 0 && bs <= 65536 &&
+        len >= 0 && len <= 64 * 1048576 && (c === 0 || c === 1) &&
+        Number.isFinite(fcrc) && Number.isFinite(dcrc))) return;
+  let raw;
+  try { raw = unb64(p[9]); } catch (e) { return; }
+  const key = `${fcrc}-${len}-${k}-${bs}-${c}`;
+  if (raw.length !== bs || crc32(raw) !== dcrc) {
+    /* Bad droplet: discard it. Do not mark its seed as seen, so a clean copy
+       of the same droplet can still be used later. Count each bad seed once. */
+    if (st && st.key === key && !st.badSeen.has(s)) {
+      st.badSeen.add(s); st.bad++;
+      if (!st.done) updateUI();
+    }
+    return;
+  }
+  if (st && st.key === key) {
+    if (st.done || st.seen.has(s)) return;
+  } else {
+    /* First droplet of a new transfer: reset, even after an old one ended. */
+    st = { key, mode: mode === 'c' ? 'c' : 'qr', k, bs, len, c, crc: fcrc, name,
+           blocks: new Array(k), known: 0, byBlock: new Map(), seen: new Set(), badSeen: new Set(),
+           count: 0, bad: 0, done: false };
     lastDrop = 0; speed = 0; codeTick = 0;
-  } else if (st.seen.has(s)) return;
+    $('result').replaceChildren();
+    $('prog').value = 0;
+  }
   st.seen.add(s); st.count++;
   codeTick++; lastDrop = performance.now();
-  addDrop(s, unb64(p[8]));
+  addDrop(s, raw);
   /* After addDrop, so the blocks this code just unlocked are counted. */
-  if (st.known) codesPerBlock = Math.min(4, Math.max(1.3, st.count / st.known));
+  if (st.known) cpb[st.mode] = Math.min(4, Math.max(1.3, st.count / st.known));
   updateUI();
   if (st.known === st.k) finish();
 }
@@ -420,7 +499,7 @@ function etaText() {
     const g = Math.floor(gap);
     return 'No codes for ' + (g < 60 ? `${g} s` : `${Math.floor(g / 60)} min`) + '. Check the camera.';
   }
-  const t = Math.round((st.k - st.known) * codesPerBlock / speed);
+  const t = Math.round((st.k - st.known) * cpb[st.mode] / speed);
   if (t > 3600) return 'Time left: more than 1 hour';
   if (t <= 3) return 'Time left: almost done';
   if (t < 60) return `Time left: about ${t} s`;
@@ -431,6 +510,7 @@ function updateUI() {
   $('prog').value = st.known / st.k;
   $('eta').textContent = etaText();
   $('recvInfo').textContent = `Droplets received: ${st.count}` +
+    `\nBad droplets discarded: ${st.bad}` +
     `\nBlocks recovered: ${st.known} of ${st.k}` + stats();
 }
 /* Once a second: update the speed and redraw the line, so it also moves when
@@ -444,26 +524,47 @@ setInterval(() => {
 async function finish() {
   st.done = true;
   $('eta').textContent = '';
-  codesPerBlock = Math.min(4, Math.max(1.3, st.count / st.k));   // exact value for this whole file
-  try { localStorage.setItem('qrCodesPerBlock', codesPerBlock.toFixed(2)); } catch (e) {}
-  measured = true; advice();
-  const data = new Uint8Array(st.len);
-  st.blocks.forEach((b, i) => data.set(b.subarray(0, Math.min(st.bs, st.len - i * st.bs)), i * st.bs));
-  const out = st.c ? await gunz(data) : data;
-  const ok = crc32(out) === st.crc;
   const res = $('result'); res.replaceChildren();
   const msg = document.createElement('p');
-  msg.className = ok ? 'good' : 'bad';
-  msg.textContent = ok ? 'Checksum OK. File received.' : 'Checksum failed. The file may be corrupted, do not use it.';
   res.appendChild(msg);
+  let out = null, ok = false;
+  try {
+    const data = new Uint8Array(st.len);
+    st.blocks.forEach((b, i) => data.set(b.subarray(0, Math.min(st.bs, st.len - i * st.bs)), i * st.bs));
+    out = st.c ? await gunz(data) : data;
+    ok = crc32(out) === st.crc;
+  } catch (e) { ok = false; }
+  msg.className = ok ? 'good' : 'bad';
   if (ok) {
+    msg.textContent = 'Checksum OK. File received.';
+    cpb[st.mode] = Math.min(4, Math.max(1.3, st.count / st.k));   // exact value for this whole file
+    cpbMeasured[st.mode] = true;
+    try { localStorage.setItem(st.mode === 'c' ? 'qrCodesPerBlock-colour' : 'qrCodesPerBlock', cpb[st.mode].toFixed(2)); } catch (e) {}
+    advice();
     let name = 'received.bin'; try { name = decodeURIComponent(st.name); } catch (e) {}
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([out])); a.download = name;
     a.textContent = `Download ${name}`;
     res.appendChild(a);
+    stopCam();
+    return;
   }
-  stopCam();
+  /* Do not dead-end: say what happened and give a way on without a reload. */
+  msg.textContent = 'Checksum failed. The file is damaged, so it was not saved. ' +
+    'You can keep scanning more droplets of this file, or start again.';
+  const row = document.createElement('div'); row.className = 'row';
+  const keep = document.createElement('button'); keep.textContent = 'Keep scanning';
+  keep.onclick = () => {
+    /* Drop the bad blocks and keep the camera on. Clean droplets of this file
+       build it again from the start; a new transfer also resets by itself. */
+    st = null; lastDrop = 0; speed = 0; codeTick = 0;
+    $('result').replaceChildren(); $('prog').value = 0; $('eta').textContent = '';
+    $('recvInfo').textContent = TIP;
+  };
+  const again = document.createElement('button'); again.textContent = 'Start again';
+  again.onclick = () => { stopCam(); clearRecv(); };
+  row.appendChild(keep); row.appendChild(again);
+  res.appendChild(row);
 }
 
 /* Camera, and scanning of a grid of codes.
@@ -502,12 +603,13 @@ function stopCam() {
   $('cam').disabled = false; $('cam').textContent = 'Start camera';
   $('guide').style.display = 'none';
 }
-$('clear').onclick = () => {
+function clearRecv() {
   st = null; lastG = 0; lastC = false; missStreak = 0; framesSeen = 0; framesHit = 0;
   $('recvHint').hidden = true;
   lastDrop = 0; speed = 0; codeTick = 0;
   $('prog').value = 0; $('result').replaceChildren(); $('recvInfo').textContent = TIP; $('eta').textContent = '';
-};
+}
+$('clear').onclick = clearRecv;
 /* Place the dashed box exactly where scanFrame() looks. */
 function positionGuide() {
   const v = $('video'), d = $('guide');
@@ -526,7 +628,7 @@ window.addEventListener('resize', () => { if (job) renderFrame(); });
 function scanLoop() {
   if (!stream) return;
   const v = $('video');
-  if (v.readyState >= 2 && v.videoWidth && !(st && st.done)) {
+  if (v.readyState >= 2 && v.videoWidth) {
     const w = Math.min(v.videoWidth, MAXP), h = Math.round(v.videoHeight * w / v.videoWidth);
     cv.width = w; cv.height = h;
     ctx.drawImage(v, 0, 0, w, h);
@@ -569,7 +671,7 @@ function scanGrid(box, side, g) {
     const tw = x1 - x0, th = y1 - y0;
     if (tw < 40 || th < 40) continue;
     const code = jsQR(copyTile(box, x0, y0, tw, th), tw, th, { inversionAttempts: 'dontInvert' });
-    if (code && code.data.startsWith('LT1|')) { hits++; ingest(code.data); }
+    if (code && code.data.startsWith('LT2|')) { hits++; ingest(code.data, 'qr'); }
     if (st && st.done) return hits;
   }
   return hits;
@@ -666,8 +768,8 @@ function scanColour(box) {
   const want = ((buf[2] << 24) | (buf[3] << 16) | (buf[4] << 8) | buf[5]) >>> 0;
   if (crc32(msg) !== want) return 0;
   const text = new TextDecoder().decode(msg);
-  if (!text.startsWith('LT1|')) return 0;
-  ingest(text);
+  if (!text.startsWith('LT2|')) return 0;
+  ingest(text, 'c');
   return 1;
 }
 
@@ -680,7 +782,7 @@ function scanFrame(ctx, w, h) {
   /* A colour frame seen just now: look for it first, it is one QR to find. */
   if (lastC) {
     if (scanColour(box)) { framesHit++; missStreak = 0; return; }
-    if (++missStreak > 40) { lastC = false; missStreak = 0; }
+    if (++missStreak > LOCK_MISS) { lastC = false; missStreak = 0; }
   }
   let bestG = 0, best = 0;
   for (const g of gridsToTry()) {
@@ -690,7 +792,7 @@ function scanFrame(ctx, w, h) {
   }
   if (best) { framesHit++; lastG = bestG; lastC = false; missStreak = 0; }  // lock the layout that works
   else if (scanColour(box)) { framesHit++; lastC = true; lastG = 0; missStreak = 0; }
-  else if (lastG && ++missStreak > 40) { lastG = 0; missStreak = 0; }  // lost it: search all again
+  else if (lastG && ++missStreak > LOCK_MISS) { lastG = 0; missStreak = 0; }  // lost it: search all again
   $('recvHint').hidden = !lastC;
 }
 
