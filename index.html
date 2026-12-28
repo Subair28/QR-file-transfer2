@@ -178,7 +178,7 @@ function build() {
     $('sendInfo').textContent = 'The QR generator did not load. Check your connection and reload the page.';
     return;
   }
-  const m = job.meta, v = $('grid').value, g = +v, col = v === 'c';
+  const m = job.meta, v = $('grid').value, g = +v, col = v === 'c', stage = $('stage');
   m.bs = col ? BS_COLOUR : (BS_BY_GRID[g] || 256);
   m.len = job.data.length;
   m.k = Math.max(1, Math.ceil(m.len / m.bs));
@@ -189,6 +189,15 @@ function build() {
     job.blocks.push(b);
   }
   seed = 1;
+  /* A colour frame holds a fixed number of characters. If the name is so long
+     that a frame cannot hold it, say so and do not start. */
+  if (col && new TextEncoder().encode(makeDrop(9999999)).length > CELLS * CELLS / 4 - 6) {
+    $('start').disabled = true; $('stop').disabled = true;
+    stage.replaceChildren(); canvases = []; shownGrid = 0;
+    $('sendInfo').textContent = `${decodeURIComponent(m.name)}: the file name is too long for the colour grid. Shorten the name, or choose another Codes per frame option.`;
+    advice();
+    return;
+  }
   $('start').disabled = false;
   $('sendInfo').textContent = `${decodeURIComponent(m.name)}: ${(job.rawLen / 1024).toFixed(1)} KB` +
     (m.c ? ` → ${(m.len / 1024).toFixed(1)} KB compressed` : ' (compression gave no gain, sending raw)') +
@@ -260,7 +269,7 @@ function colourBytes(text) {
 }
 function drawColour(canvas, text, cssW) {
   const buf = colourBytes(text);
-  if (!buf) return;
+  if (!buf) return false;
   const u = 5, c = canvas.getContext('2d');     // u: pixels per unit inside the canvas
   canvas.width = FW * u; canvas.height = FH * u;
   canvas.style.width = cssW + 'px';
@@ -283,6 +292,14 @@ function drawColour(canvas, text, cssW) {
     c.fillStyle = cssRGB(CPAL[(buf[k >> 2] >> (6 - 2 * (k & 3))) & 3]);
     c.fillRect((GRID_X + i * CELL_U) * u, (GRID_Y + j * CELL_U) * u, CELL_U * u, CELL_U * u);
   }
+  return true;
+}
+/* Last guard: if a colour frame still cannot hold the text, stop and say why. */
+function colourTooLong() {
+  clearInterval(timer); timer = null;
+  if (wake) { wake.release(); wake = null; }
+  $('start').disabled = true; $('stop').disabled = true;
+  $('sendInfo').textContent = 'The file name is too long for the colour grid. Shorten the name, or choose another Codes per frame option.';
 }
 
 /* Set the stage width, and rebuild the canvases when the grid size changes. */
@@ -302,7 +319,7 @@ function renderFrame() {
   if (!job) return;
   const v = syncStage(), w = $('stage').getBoundingClientRect().width || 400;
   if (v === 'c') {
-    drawColour(canvases[0], makeDrop(seed++), Math.max(160, Math.floor(w - 2 * PAD_PX)));
+    if (!drawColour(canvases[0], makeDrop(seed++), Math.max(160, Math.floor(w - 2 * PAD_PX)))) colourTooLong();
     return;
   }
   const g = +v;
